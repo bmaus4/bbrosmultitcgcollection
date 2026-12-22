@@ -57,37 +57,56 @@ const CardScanner = ({ onCardScanned, showMessage }) => {
     const [guide, setGuide] = useState(null);
     const [cameras, setCameras] = useState([]);
     const videoRef = useRef(null), streamRef = useRef(null), workerRef = useRef(null), fuseRef = useRef(null);
-    const busy = useRef(false), alive = useRef(true);
+    const busy = useRef(false), request = useRef(0);
+    const [cameraId, setCameraId] = useState('');
+    const [info, setInfo] = useState('');
     const motion = useRef({ prev: null, last: null, still: 0 });
 
-    const startCamera = useCallback(async (deviceId) => {
+    // `basic` asks for any picture at all, for cameras that dislike the preferred settings
+    const startCamera = useCallback(async (deviceId, basic = false) => {
+        const id = ++request.current;
+        streamRef.current?.getTracks().forEach(t => t.stop());
+        setStatus('Starting camera…');
         try {
-            streamRef.current?.getTracks().forEach(t => t.stop());
-            const stream = await navigator.mediaDevices.getUserMedia({
-                video: { ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } }), width: { ideal: 1920 }, height: { ideal: 1080 } }
-            });
-            if (!alive.current) { stream.getTracks().forEach(t => t.stop()); return; }
+            const video = basic ? {} : { width: { ideal: 1920 }, height: { ideal: 1080 }, ...(!deviceId && { facingMode: { ideal: 'environment' } }) };
+            if (deviceId) video.deviceId = { exact: deviceId };
+            const stream = await navigator.mediaDevices.getUserMedia({ video: Object.keys(video).length ? video : true });
+            // A newer request (or closing the scanner) makes this one stale
+            if (id !== request.current) { stream.getTracks().forEach(t => t.stop()); return; }
             streamRef.current = stream;
-            videoRef.current.srcObject = stream;
-            await videoRef.current.play();
-            stream.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+            const el = videoRef.current;
+            el.muted = true;
+            el.srcObject = stream;
+            const track = stream.getVideoTracks()[0];
             const devices = await navigator.mediaDevices.enumerateDevices();
             setCameras(devices.filter(d => d.kind === 'videoinput'));
+            setCameraId(track.getSettings().deviceId || '');
+            await el.play();
             setStatus('Fill the frame with one card. Avoid glare.');
+            setTimeout(() => {
+                if (id !== request.current) return;
+                let problem = '';
+                if (!el.videoWidth || track.muted) problem = 'The camera is on but sending no picture.';
+                else {
+                    const g = grab(el, el.videoWidth, el.videoHeight, 32).getContext('2d').getImageData(0, 0, 32, 44).data;
+                    if (!g.some((v, i) => i % 4 !== 3 && v > 24)) problem = 'The camera is sending a black picture.';
+                }
+                setInfo(`${track.label || 'Camera'}, ${el.videoWidth} × ${el.videoHeight}`);
+                if (problem) setStatus(`${problem} Check the lens cover, close other apps using the camera, or pick another camera.`);
+            }, 2500);
         } catch (e) {
             console.error(e);
-            setStatus('Camera unavailable. Use a photo instead.');
+            if (id === request.current) setStatus(`Camera did not start (${e.name}). Tap Restart camera or use a photo.`);
         }
     }, []);
 
     useEffect(() => {
-        alive.current = true;
         startCamera();
         getJson('/catalog/card-names')
             .then(d => { fuseRef.current = new Fuse(d.data, { threshold: 0.35, ignoreLocation: true, includeScore: true }); })
             .catch(() => {});
         return () => {
-            alive.current = false;
+            request.current += 1;
             streamRef.current?.getTracks().forEach(t => t.stop());
             workerRef.current?.then(w => w.terminate());
             workerRef.current = null;
@@ -196,13 +215,15 @@ const CardScanner = ({ onCardScanned, showMessage }) => {
                 {guide && <div style={guide} className="absolute border-4 border-yellow-300 rounded-xl pointer-events-none" />}
             </div>
             <p role="status">{status}</p>
+            {info && <p className="text-sm text-gray-300">Camera: {info}</p>}
             {read && <p className="text-sm text-gray-300">Title read as: {read}</p>}
             <div className="flex flex-wrap gap-2 items-center">
                 <button type="button" onClick={scanNow} className={button}>Scan card</button>
                 <label className="flex gap-1"><input type="checkbox" checked={auto} onChange={e => setAuto(e.target.checked)} /> Auto-scan</label>
                 <label className={button}>Use a photo<input type="file" accept="image/*" capture="environment" onChange={fromPhoto} className="hidden" /></label>
+                <button type="button" onClick={() => startCamera(cameraId, true)} className={button}>Restart camera</button>
                 {cameras.length > 1 && (
-                    <select aria-label="Camera" onChange={e => startCamera(e.target.value)} className={button}>
+                    <select aria-label="Camera" value={cameraId} onChange={e => startCamera(e.target.value)} className={button}>
                         {cameras.map((c, i) => <option key={c.deviceId} value={c.deviceId}>{c.label || `Camera ${i + 1}`}</option>)}
                     </select>
                 )}
