@@ -178,7 +178,7 @@ function App() {
             let newCollection;
             if (existingCardIndex > -1) {
                 newCollection = [...tcgData.collection];
-                newCollection[existingCardIndex].quantity += 1;
+                newCollection[existingCardIndex] = { ...newCollection[existingCardIndex], quantity: newCollection[existingCardIndex].quantity + 1 };
             } else {
                 newCollection = [{ ...cardData, quantity: 1, dateAdded: new Date().toISOString() }, ...tcgData.collection];
             }
@@ -195,7 +195,7 @@ function App() {
 
             const newCollection = [...tcgData.collection];
             if (newCollection[cardIndex].quantity > 1) {
-                newCollection[cardIndex].quantity -= 1;
+                newCollection[cardIndex] = { ...newCollection[cardIndex], quantity: newCollection[cardIndex].quantity - 1 };
             } else {
                 newCollection.splice(cardIndex, 1);
             }

@@ -300,10 +300,7 @@ const CollectionManager = ({ tcg, config, collection, onDeleteCard, onAddCard, s
             <Modal isOpen={isScannerOpen} onClose={() => setIsScannerOpen(false)} title="MTG Card Scanner">
                 <CardScanner 
                     showMessage={showMessage}
-                    onCardScanned={async (cardName) => {
-                        setIsScannerOpen(false); // Close modal first
-                        await handleSearch(cardName); // Then search/add
-                    }}
+                    onCardScanned={onAddCard}
                 />
             </Modal>
         </div>

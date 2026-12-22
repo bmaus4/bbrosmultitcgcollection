@@ -30,7 +30,7 @@ export const searchCard = async (tcg, cardName) => {
     }
 };
 
-const normalizeMtgData = (card) => ({
+export const normalizeMtgData = (card) => ({
     ...card,
     id: card.id || '',
     name: card.name || 'Unknown Card',

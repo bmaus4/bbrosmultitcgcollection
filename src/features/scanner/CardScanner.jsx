@@ -1,257 +1,220 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { RefreshCw } from 'lucide-react';
-import Tesseract from 'tesseract.js';
+import { createWorker } from 'tesseract.js';
 import Fuse from 'fuse.js';
+import { normalizeMtgData } from '../../services/api';
 
-// Optimizations for speed and "Best Guess" logic
-const SCAN_WINDOW_MS = 3000; // Look for 3 seconds before deciding
-const MATCH_THRESHOLD = 0.4; // 0.0 is perfect, 0.4 allows partial/ocr errors
-const SCAN_COOLDOWN = 1.5; // Faster turnaround between cards
+const API = 'https://api.scryfall.com';
+const getJson = async (path) => {
+    const r = await fetch(API + path);
+    if (!r.ok) throw new Error('Scryfall ' + r.status);
+    return r.json();
+};
+
+// Largest card-shaped box (63x88) in the middle of the picture. The on-screen guide uses the same box.
+const cardBox = (W, H) => {
+    let h = H * 0.9, w = (h * 63) / 88;
+    if (w > W * 0.9) { w = W * 0.9; h = (w * 88) / 63; }
+    return [(W - w) / 2, (H - h) / 2, w, h];
+};
+const grab = (src, W, H, outW) => {
+    const [x, y, w, h] = cardBox(W, H);
+    const c = document.createElement('canvas');
+    c.width = outW || w;
+    c.height = (c.width * 88) / 63;
+    c.getContext('2d').drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
+    return c;
+};
+
+// Cut out one strip of the card, enlarge it, and make dark text on a light background.
+const strip = (card, [x, y, w, h], hard) => {
+    const c = document.createElement('canvas');
+    c.width = 1400;
+    c.height = (card.height * h * 1400) / (card.width * w);
+    const g = c.getContext('2d');
+    g.drawImage(card, card.width * x, card.height * y, card.width * w, card.height * h, 0, 0, c.width, c.height);
+    const img = g.getImageData(0, 0, c.width, c.height), d = img.data, lum = [];
+    let lo = 255, hi = 0, sum = 0;
+    for (let i = 0; i < d.length; i += 4) {
+        const l = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+        lum.push(l); sum += l; lo = Math.min(lo, l); hi = Math.max(hi, l);
+    }
+    const dark = sum / lum.length < 110;
+    lum.forEach((l, j) => {
+        let v = ((l - lo) * 255) / (hi - lo || 1);
+        if (dark) v = 255 - v;
+        if (hard) v = v > 135 ? 255 : 0;
+        d[j * 4] = d[j * 4 + 1] = d[j * 4 + 2] = v;
+    });
+    g.putImageData(img, 0, 0);
+    return c;
+};
 
 const CardScanner = ({ onCardScanned, showMessage }) => {
-    const [isScanning, setIsScanning] = useState(false);
-    const [status, setStatus] = useState('Initializing...');
-    const [debugText, setDebugText] = useState(''); 
-    const [allCardNames, setAllCardNames] = useState([]);
-    const [fuse, setFuse] = useState(null);
+    const [status, setStatus] = useState('Starting camera…');
+    const [matches, setMatches] = useState([]);
+    const [read, setRead] = useState('');
+    const [auto, setAuto] = useState(true);
+    const [guide, setGuide] = useState(null);
     const [cameras, setCameras] = useState([]);
-    const [activeCameraId, setActiveCameraId] = useState(null);
-    
-    // Accumulate reads over time window
-    const accumulatedReads = useRef([]);
-    const scanWindowStart = useRef(0);
-    const lastSuccessTime = useRef(0);
+    const videoRef = useRef(null), streamRef = useRef(null), workerRef = useRef(null), fuseRef = useRef(null);
+    const busy = useRef(false), alive = useRef(true);
+    const motion = useRef({ prev: null, last: null, still: 0 });
 
-    const videoRef = useRef(null);
-    const canvasRef = useRef(null);
-    const streamRef = useRef(null);
-
-    // 1. Load Card Catalog
-    useEffect(() => {
-        const fetchCardNames = async () => {
-            try {
-                const response = await fetch("https://api.scryfall.com/catalog/card-names");
-                const data = await response.json();
-                setAllCardNames(data.data);
-                // Lower threshold = stricter, Higher = fuzzier. 0.4 is a good balance.
-                setFuse(new Fuse(data.data, { threshold: 0.4, minMatchCharLength: 4 })); 
-                setStatus('Ready to Scan');
-            } catch (error) {
-                console.error(error);
-                showMessage("Failed to load card database.", "error");
-            }
-        };
-        fetchCardNames();
-    }, [showMessage]);
-
-    // 2. Initialize Camera Logic
-    const startCamera = useCallback(async (deviceId = null) => {
-        if (streamRef.current) {
-            streamRef.current.getTracks().forEach(track => track.stop());
-        }
-
+    const startCamera = useCallback(async (deviceId) => {
         try {
-            const constraints = {
-                video: {
-                    deviceId: deviceId ? { exact: deviceId } : undefined,
-                    facingMode: deviceId ? undefined : 'environment',
-                    width: { ideal: 1280 },
-                    height: { ideal: 720 }
-                }
-            };
-
-            const stream = await navigator.mediaDevices.getUserMedia(constraints);
+            streamRef.current?.getTracks().forEach(t => t.stop());
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } }), width: { ideal: 1920 }, height: { ideal: 1080 } }
+            });
+            if (!alive.current) { stream.getTracks().forEach(t => t.stop()); return; }
             streamRef.current = stream;
-            
-            if (videoRef.current) {
-                videoRef.current.srcObject = stream;
-                videoRef.current.onloadedmetadata = () => {
-                    videoRef.current.play().catch(e => console.error("Play error:", e));
-                    setIsScanning(true);
-                    setStatus('Align title in box');
-                    scanWindowStart.current = Date.now(); // Start the timer
-                };
-            }
-
+            videoRef.current.srcObject = stream;
+            await videoRef.current.play();
+            stream.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
             const devices = await navigator.mediaDevices.enumerateDevices();
             setCameras(devices.filter(d => d.kind === 'videoinput'));
-
-        } catch (err) {
-            console.error("Camera Error:", err);
-            showMessage("Camera access denied. Please check permissions.", "error");
+            setStatus('Fill the frame with one card. Avoid glare.');
+        } catch (e) {
+            console.error(e);
+            setStatus('Camera unavailable. Use a photo instead.');
         }
-    }, [showMessage]);
+    }, []);
 
     useEffect(() => {
-        if (allCardNames.length > 0 && !isScanning) {
-            startCamera();
-        }
+        alive.current = true;
+        startCamera();
+        getJson('/catalog/card-names')
+            .then(d => { fuseRef.current = new Fuse(d.data, { threshold: 0.35, ignoreLocation: true, includeScore: true }); })
+            .catch(() => {});
         return () => {
-            if (streamRef.current) {
-                streamRef.current.getTracks().forEach(track => track.stop());
-            }
+            alive.current = false;
+            streamRef.current?.getTracks().forEach(t => t.stop());
+            workerRef.current?.then(w => w.terminate());
+            workerRef.current = null;
         };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [allCardNames]); 
+    }, [startCamera]);
 
-    // Finalize the best guess from the window
-    const processBestGuess = useCallback(() => {
-        const reads = accumulatedReads.current;
-        if (reads.length === 0) {
-            // Reset window if nothing found
-            scanWindowStart.current = Date.now();
-            return;
-        }
+    const ocr = async (image, mode) => {
+        workerRef.current = workerRef.current || createWorker('eng');
+        const worker = await workerRef.current;
+        await worker.setParameters({ tessedit_pageseg_mode: mode });
+        return (await worker.recognize(image)).data.text.trim();
+    };
 
-        // Count occurrences of each card name
-        const counts = {};
-        reads.forEach(name => {
-            counts[name] = (counts[name] || 0) + 1;
-        });
-
-        // Find the card with the highest count
-        let bestGuess = null;
-        let maxCount = 0;
-        Object.entries(counts).forEach(([name, count]) => {
-            if (count > maxCount) {
-                maxCount = count;
-                bestGuess = name;
+    const identify = async (card) => {
+        if (busy.current) return;
+        busy.current = true;
+        setMatches([]);
+        setStatus('Reading…');
+        try {
+            // Set code and collector number, bottom left
+            const foot = await ocr(strip(card, [0.03, 0.915, 0.5, 0.075]), '6');
+            const set = foot.match(/\b([A-Z0-9]{3,4})\b\W{0,4}(?:EN|ES|FR|DE|IT|PT|JA)\b/)?.[1];
+            const num = foot.match(/\b0*([1-9]\d{0,3})\b/)?.[1];
+            let found = null, title = '';
+            for (const hard of [false, true]) {
+                title = (await ocr(strip(card, [0.05, 0.035, 0.74, 0.075], hard), '7')).replace(/[^a-zA-Z0-9',\- ]/g, '').trim();
+                if (title.length < 3) continue;
+                found = await getJson('/cards/named?fuzzy=' + encodeURIComponent(title)).catch(() => null);
+                const guess = !found && fuseRef.current?.search(title)[0];
+                if (guess) found = await getJson('/cards/named?exact=' + encodeURIComponent(guess.item)).catch(() => null);
+                if (found) break;
             }
-        });
-
-        // Threshold: Must have seen it at least twice in the window to confirm
-        if (bestGuess && maxCount >= 2) {
-            setStatus(`ADDED: ${bestGuess}`);
-            onCardScanned(bestGuess);
-            lastSuccessTime.current = Date.now();
-            accumulatedReads.current = []; // Clear buffer
-        } 
-        
-        // Reset window for next card
-        scanWindowStart.current = Date.now();
-        accumulatedReads.current = [];
-        
-    }, [onCardScanned]);
-
-
-    // Image Pre-processing Helper
-    const preprocessImage = (ctx, width, height) => {
-        const imageData = ctx.getImageData(0, 0, width, height);
-        const data = imageData.data;
-        for (let i = 0; i < data.length; i += 4) {
-            const avg = (data[i] + data[i + 1] + data[i + 2]) / 3;
-            const val = avg > 100 ? 255 : 0; // High contrast threshold
-            data[i] = val; 
-            data[i + 1] = val; 
-            data[i + 2] = val; 
+            setRead(title);
+            let list = [];
+            if (found) {
+                const all = await getJson('/cards/search?unique=prints&q=' + encodeURIComponent(`!"${found.name}" game:paper`));
+                const exact = c => (c.set === set?.toLowerCase() ? 2 : 0) + (c.collector_number === num ? 1 : 0);
+                list = all.data.sort((a, b) => exact(b) - exact(a));
+            } else if (set && num) {
+                list = [await getJson(`/cards/${set.toLowerCase()}/${num}`)];
+            }
+            setMatches(list.slice(0, 24));
+            setStatus(list.length ? 'Tap your printing to add it.' : 'No match. Flatten the card, reduce glare and try again.');
+        } catch (e) {
+            console.error(e);
+            setStatus('Could not look up that card. Try again.');
         }
-        ctx.putImageData(imageData, 0, 0);
+        busy.current = false;
     };
 
-    // 3. Scanning Loop
+    // Auto-scan once the picture is still, detailed, and different from the last scan
     useEffect(() => {
-        let interval;
-        if (isScanning && fuse) {
-            interval = setInterval(async () => {
-                const now = Date.now();
-                
-                // Cooldown check
-                if ((now - lastSuccessTime.current) / 1000 < SCAN_COOLDOWN) {
-                    setStatus("Cooldown...");
-                    return;
-                }
+        if (!auto || matches.length) return;
+        const timer = setInterval(() => {
+            const v = videoRef.current, m = motion.current;
+            if (busy.current || !v?.videoWidth) return;
+            const small = grab(v, v.videoWidth, v.videoHeight, 64);
+            const d = small.getContext('2d').getImageData(0, 0, 64, small.height).data;
+            const g = [];
+            for (let i = 0; i < d.length; i += 4) g.push(d[i + 1]);
+            const diff = a => (a ? g.reduce((s, p, i) => s + Math.abs(p - a[i]), 0) / g.length : 99);
+            const edge = g.reduce((s, p, i) => s + Math.abs(p - (i ? g[i - 1] : p)), 0) / g.length;
+            m.still = diff(m.prev) < 7 && edge > 9 ? m.still + 1 : 0;
+            m.prev = g;
+            if (m.still >= 3 && diff(m.last) > 18) {
+                m.last = g;
+                m.still = 0;
+                identify(grab(v, v.videoWidth, v.videoHeight));
+            }
+        }, 300);
+        return () => clearInterval(timer);
+    });
 
-                // Check if scan window time is up
-                if (now - scanWindowStart.current > SCAN_WINDOW_MS) {
-                    processBestGuess();
-                    return;
-                }
-
-                if (videoRef.current && canvasRef.current) {
-                    const video = videoRef.current;
-                    const canvas = canvasRef.current;
-                    const ctx = canvas.getContext('2d');
-
-                    if (video.videoWidth === 0) return;
-
-                    // Scan Region: Top 20%
-                    const roiX = video.videoWidth * 0.15;
-                    const roiY = video.videoHeight * 0.15; 
-                    const roiW = video.videoWidth * 0.7;
-                    const roiH = video.videoHeight * 0.20;
-
-                    canvas.width = roiW;
-                    canvas.height = roiH;
-                    ctx.drawImage(video, roiX, roiY, roiW, roiH, 0, 0, roiW, roiH);
-                    
-                    preprocessImage(ctx, roiW, roiH);
-
-                    const { data: { text } } = await Tesseract.recognize(canvas, 'eng');
-                    const cleaned = text.replace(/[^a-zA-Z\s]/g, '').trim();
-
-                    if (cleaned.length > 3) {
-                        setDebugText(cleaned); 
-                        const results = fuse.search(cleaned);
-                        
-                        if (results.length > 0 && results[0].score < MATCH_THRESHOLD) { 
-                            const match = results[0].item;
-                            // Add match to buffer
-                            accumulatedReads.current.push(match);
-                            setStatus(`Identifying: ${match}...`);
-                        }
-                    }
-                }
-            }, 400); // Check faster (400ms) to gather more data points
-        }
-        return () => clearInterval(interval);
-    }, [isScanning, fuse, processBestGuess]);
-
-    const switchCamera = () => {
-        if (cameras.length > 1) {
-            const currentIndex = cameras.findIndex(c => c.deviceId === activeCameraId);
-            const nextIndex = (currentIndex + 1) % cameras.length;
-            const nextId = cameras[nextIndex].deviceId;
-            setActiveCameraId(nextId);
-            startCamera(nextId);
+    const fitGuide = () => {
+        const { videoWidth: W, videoHeight: H } = videoRef.current;
+        const [x, y, w, h] = cardBox(W, H);
+        setGuide({ left: `${(x / W) * 100}%`, top: `${(y / H) * 100}%`, width: `${(w / W) * 100}%`, height: `${(h / H) * 100}%` });
+    };
+    const scanNow = () => {
+        const v = videoRef.current;
+        if (v?.videoWidth) identify(grab(v, v.videoWidth, v.videoHeight));
+    };
+    const fromPhoto = async (e) => {
+        const file = e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+            const img = await createImageBitmap(file, { imageOrientation: 'from-image' });
+            identify(grab(img, img.width, img.height));
+        } catch {
+            showMessage('Could not open that photo.', 'error');
         }
     };
+    const pick = (card) => {
+        const face = card.card_faces?.[0] || {};
+        onCardScanned(normalizeMtgData({ ...card, image_uris: card.image_uris || face.image_uris, oracle_text: card.oracle_text || face.oracle_text }));
+        setMatches([]);
+        setStatus('Added. Show the next card.');
+    };
 
+    const button = 'px-4 py-2 rounded-lg bg-gray-700 text-white hover:bg-gray-600';
     return (
-        <div className="flex flex-col items-center w-full h-full bg-black rounded-xl overflow-hidden relative">
-            <div className="relative w-full aspect-video bg-gray-900">
-                <video ref={videoRef} className="w-full h-full object-cover" playsInline muted />
-                
-                <div className="absolute inset-0 pointer-events-none flex flex-col items-center">
-                    <div className={`w-full p-2 text-white text-center text-sm font-mono backdrop-blur-md border-b border-gray-700 transition-colors ${status.includes('ADDED') ? 'bg-green-600' : 'bg-black/70'}`}>
-                        {status}
-                    </div>
-
-                    <div className={`mt-12 w-[70%] h-[20%] border-4 rounded-lg shadow-[0_0_30px_rgba(0,0,0,0.5)] relative transition-colors border-white/40`}>
-                        <div className="absolute -top-6 left-1/2 -translate-x-1/2 text-white/90 text-xs font-bold bg-black/60 px-3 py-1 rounded-full uppercase tracking-wider">
-                            Card Title
-                        </div>
-                    </div>
-
-                    <div className="mt-auto mb-4 bg-black/60 px-4 py-2 rounded-full text-gray-300 text-xs font-mono">
-                         Raw: <span className="text-white font-bold">{debugText || "..."}</span>
-                    </div>
-                </div>
+        <div className="space-y-3 text-white">
+            <div className="relative bg-black rounded-xl overflow-hidden">
+                <video ref={videoRef} onResize={fitGuide} onLoadedMetadata={fitGuide} className="block w-full" autoPlay playsInline muted />
+                {guide && <div style={guide} className="absolute border-4 border-yellow-300 rounded-xl pointer-events-none" />}
             </div>
-
-            <div className="flex gap-4 mt-4 mb-2">
+            <p role="status">{status}</p>
+            {read && <p className="text-sm text-gray-300">Title read as: {read}</p>}
+            <div className="flex flex-wrap gap-2 items-center">
+                <button type="button" onClick={scanNow} className={button}>Scan card</button>
+                <label className="flex gap-1"><input type="checkbox" checked={auto} onChange={e => setAuto(e.target.checked)} /> Auto-scan</label>
+                <label className={button}>Use a photo<input type="file" accept="image/*" capture="environment" onChange={fromPhoto} className="hidden" /></label>
                 {cameras.length > 1 && (
-                    <button onClick={switchCamera} className="p-3 bg-gray-700 rounded-full text-white hover:bg-gray-600 transition-colors">
-                        <RefreshCw size={24} />
-                    </button>
+                    <select aria-label="Camera" onChange={e => startCamera(e.target.value)} className={button}>
+                        {cameras.map((c, i) => <option key={c.deviceId} value={c.deviceId}>{c.label || `Camera ${i + 1}`}</option>)}
+                    </select>
                 )}
             </div>
-            <canvas ref={canvasRef} className="hidden" />
-            
-            {allCardNames.length === 0 && (
-                <div className="absolute inset-0 bg-black/80 flex items-center justify-center text-yellow-400 font-mono z-50">
-                    Loading card catalog...
-                </div>
-            )}
+            <div className="grid grid-cols-3 gap-2">
+                {matches.map(c => (
+                    <button type="button" key={c.id} onClick={() => pick(c)} className="text-xs">
+                        <img src={(c.image_uris || c.card_faces?.[0]?.image_uris)?.small} alt={c.name} className="rounded-md w-full" />
+                        {c.set.toUpperCase()} {c.collector_number}
+                    </button>
+                ))}
+            </div>
         </div>
     );
 };
